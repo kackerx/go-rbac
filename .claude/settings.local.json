@@ -6,7 +6,11 @@
       "Read(//Users/apple/**)",
       "Bash(go build:*)",
       "Bash(go mod tidy:*)",
-      "Bash(git add:*)"
+      "Bash(git add:*)",
+      "Bash(git commit:*)",
+      "Bash(sed:*)",
+      "Bash(cat:*)",
+      "Bash(perl:*)"
     ]
   },
   "outputStyle": "Explanatory"

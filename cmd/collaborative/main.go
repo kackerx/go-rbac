@@ -26,6 +26,7 @@ type CellUpdate struct {
 	Value   string `json:"value"`
 	UserID  string `json:"userId"`
 	Version int64  `json:"version"` // 时间戳用于 LWW
+	OpType  string `json:"opType"`  // 操作类型: enter, leave, update
 }
 
 // SpreadsheetServer 协同表格服务器
@@ -77,9 +78,16 @@ func (s *SpreadsheetServer) handleWebSocket(c *gin.Context) {
 			update.Version = time.Now().UnixNano()
 		}
 
-		// 发布到 Redis
-		if err := s.publishUpdate(update); err != nil {
-			log.Printf("Publish error: %v", err)
+		// 根据操作类型决定是否发布到 Redis
+		// 只有内容更新才需要广播给其他用户
+		if update.OpType == "update" {
+			// 发布到 Redis
+			if err := s.publishUpdate(update); err != nil {
+				log.Printf("Publish error: %v", err)
+			}
+		} else {
+			// 对于进入/离开单元格操作，只在服务端记录日志
+			log.Printf("User %s %s cell [%d,%d]", update.UserID, update.OpType, update.Row, update.Col)
 		}
 	}
 
@@ -105,6 +113,8 @@ func (s *SpreadsheetServer) handleRedisMessages(conn *websocket.Conn, pubsub *re
 			log.Printf("Unmarshal error: %v", err)
 			continue
 		}
+
+		log.Printf("Received update: %v", update)
 
 		// 发送给客户端
 		if err := conn.WriteJSON(update); err != nil {
@@ -161,14 +171,31 @@ func main() {
 							cell.dataset.row = row;
 							cell.dataset.col = col;
 
-							cell.addEventListener('blur', (e) => {
+							let lastValue = '';
+
+						cell.addEventListener('focus', (e) => {
+							const target = e.target;
+								lastValue = target.textContent;
+							const update = {
+								row: parseInt(target.dataset.row),
+								col: parseInt(target.dataset.col),
+								value: target.textContent,
+								userId: 'user_' + Math.random().toString(36).substr(2, 9),
+								version: Date.now(),
+								opType: 'enter'
+							};
+							ws.send(JSON.stringify(update));
+						});
+
+						cell.addEventListener('blur', (e) => {
 								const target = e.target;
 								const update = {
 									row: parseInt(target.dataset.row),
 									col: parseInt(target.dataset.col),
 									value: target.textContent,
 									userId: 'user_' + Math.random().toString(36).substr(2, 9),
-									version: Date.now()
+									version: Date.now(),
+								opType: target.textContent !== lastValue ? 'update' : 'leave'
 								};
 								ws.send(JSON.stringify(update));
 							});
