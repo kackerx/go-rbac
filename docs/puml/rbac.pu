@@ -1,0 +1,12 @@
+@startuml
+class Dept {
+    id
+    name
+    level
+    seq
+    remark
+    parent_id
+    status
+    getName() string
+}
+@enduml
