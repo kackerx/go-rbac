@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -29,10 +30,17 @@ type CellUpdate struct {
 	OpType  string `json:"opType"`  // 操作类型: enter, leave, update
 }
 
+// Client 客户端连接信息
+type Client struct {
+	Conn        *websocket.Conn
+	UserID      string
+	SpreadsheetID string
+}
+
 // SpreadsheetServer 协同表格服务器
 type SpreadsheetServer struct {
 	redisClient *redis.Client
-	clients     map[*websocket.Conn]bool
+	clients     map[*websocket.Conn]*Client
 	clientsMu   sync.Mutex
 }
 
@@ -41,7 +49,7 @@ func NewSpreadsheetServer(redisAddr string) *SpreadsheetServer {
 		redisClient: redis.NewClient(&redis.Options{
 			Addr: redisAddr,
 		}),
-		clients: make(map[*websocket.Conn]bool),
+		clients: make(map[*websocket.Conn]*Client),
 	}
 }
 
@@ -53,9 +61,27 @@ func (s *SpreadsheetServer) handleWebSocket(c *gin.Context) {
 	}
 	defer conn.Close()
 
+	client := &Client{
+		Conn:        conn,
+		UserID:      "anonymous",
+		SpreadsheetID: c.Query("spreadsheetId"),
+	}
+
 	s.clientsMu.Lock()
-	s.clients[conn] = true
+	s.clients[conn] = client
 	s.clientsMu.Unlock()
+
+	// 设置Pong处理器
+	conn.SetPongHandler(func(string) error {
+		conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		return nil
+	})
+
+	// 设置初始读取超时
+	conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+
+	// 启动心跳协程
+	go s.startPing(client)
 
 	// 订阅 Redis 频道
 	pubsub := s.redisClient.Subscribe(context.Background(), "spreadsheet_updates")
@@ -69,9 +95,17 @@ func (s *SpreadsheetServer) handleWebSocket(c *gin.Context) {
 		var update CellUpdate
 		err := conn.ReadJSON(&update)
 		if err != nil {
-			log.Printf("Read error: %v", err)
+			// 检查错误类型
+			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+				log.Printf("Connection timeout: %v", client.UserID)
+			} else if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
+				log.Printf("WebSocket error: %v", err)
+			}
 			break
 		}
+
+		// 重置读取超时（每次成功读取消息后）
+		conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 
 		// 设置版本时间戳
 		if update.Version == 0 {
@@ -91,6 +125,7 @@ func (s *SpreadsheetServer) handleWebSocket(c *gin.Context) {
 		}
 	}
 
+	// 连接关闭，清理资源
 	s.clientsMu.Lock()
 	delete(s.clients, conn)
 	s.clientsMu.Unlock()
@@ -120,6 +155,31 @@ func (s *SpreadsheetServer) handleRedisMessages(conn *websocket.Conn, pubsub *re
 		if err := conn.WriteJSON(update); err != nil {
 			log.Printf("Write error: %v", err)
 			break
+		}
+	}
+}
+
+// startPing 启动心跳协程，定期发送 Ping 消息
+func (s *SpreadsheetServer) startPing(client *Client) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			s.clientsMu.Lock()
+			_, exists := s.clients[client.Conn]
+			s.clientsMu.Unlock()
+
+			if !exists {
+				return // 客户端已断开连接
+			}
+
+			// 发送 Ping 消息
+			if err := client.Conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				log.Printf("Ping error: %v", err)
+				return
+			}
 		}
 	}
 }
